@@ -68,6 +68,13 @@ function createRateLimiters() {
       max: 30,
       message: 'You are sending messages too fast. Please slow down.',
     }),
+    // Auth endpoints (signup / signin)
+    authLimiter: createLimiter({
+      name: 'auth',
+      windowMs: 15 * 60 * 1000,
+      max: 25,
+      message: 'Too many authentication attempts. Please wait a few minutes.',
+    }),
   };
 }
 

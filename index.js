@@ -22,7 +22,7 @@ try {
 mongoose.set('sanitizeFilter', true);
 
 const { server, io } = createServerApp(config);
-let cleanupTimer = null;
+let cleanupHandle = null;
 
 // Global Error Guards
 process.on('unhandledRejection', (reason) => {
@@ -52,7 +52,7 @@ async function shutdown(signal) {
     event: 'GRACEFUL_SHUTDOWN',
     detail: signal,
   });
-  if (cleanupTimer) clearInterval(cleanupTimer);
+  if (cleanupHandle?.stop) cleanupHandle.stop();
   io.close();
   server.close(async () => {
     try {
@@ -81,7 +81,7 @@ mongoose
       category: 'database',
       event: 'MONGODB_CONNECTED',
     });
-    cleanupTimer = await startCleanupJob();
+    cleanupHandle = await startCleanupJob(60_000, io);
     server.listen(config.port, '0.0.0.0', () => {
       logSecurityEvent({
         level: 'info',

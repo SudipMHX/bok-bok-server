@@ -9,6 +9,7 @@ const Room = require('../models/Room');
 const Message = require('../models/Message');
 const { createServerApp } = require('../app');
 const { cleanupExpiredRooms } = require('../utils/cleanup');
+const { purgeExpiredGhostMessages } = require('../services/messageService');
 const { validateEnv } = require('../utils/env');
 
 // ─── Isolated In-Memory Mongoose Store (never touches real/prod MongoDB) ────
@@ -20,13 +21,26 @@ const store = {
 function matchesFilter(doc, filter = {}) {
   const sanitized = mongoose.sanitizeFilter({ ...filter });
   for (const [key, cond] of Object.entries(sanitized)) {
+    if (key === '$or' && Array.isArray(cond)) {
+      if (!cond.some((sub) => matchesFilter(doc, sub))) return false;
+      continue;
+    }
+    if (key.includes('.')) {
+      const [arrKey, subKey] = key.split('.');
+      const arr = doc[arrKey];
+      if (!Array.isArray(arr) || !arr.some((item) => item && item[subKey] === cond)) {
+        return false;
+      }
+      continue;
+    }
     const val = doc[key];
     if (cond && typeof cond === 'object' && !Array.isArray(cond) && !(cond instanceof Date)) {
       if ('$eq' in cond) {
         if (val !== cond.$eq) return false;
       } else {
-        if ('$gt' in cond && !(val > cond.$gt)) return false;
-        if ('$lte' in cond && !(val <= cond.$lte)) return false;
+        if ('$ne' in cond && val === cond.$ne) return false;
+        if ('$gt' in cond && !(val !== null && val !== undefined && val > cond.$gt)) return false;
+        if ('$lte' in cond && !(val !== null && val !== undefined && val <= cond.$lte)) return false;
         if ('$in' in cond && !cond.$in.includes(val)) return false;
       }
     } else if (val !== cond) {
@@ -71,18 +85,31 @@ function makeQuery(resolveFn) {
   return q;
 }
 
-function applySelect(doc, selectStr) {
-  if (!selectStr) return { ...doc };
-  const tokens = selectStr.split(/\s+/).filter(Boolean);
+const ROOM_HIDDEN_FIELDS = new Set([
+  'adminTokenHash',
+  'passcodeHash',
+  'passcodeSalt',
+  'oneTimeInvites',
+]);
+
+const MESSAGE_HIDDEN_FIELDS = new Set(['reportedBy']);
+
+function applySelect(doc, selectStr, hiddenFields = new Set()) {
+  const tokens = selectStr ? selectStr.split(/\s+/).filter(Boolean) : [];
+  const plusFields = new Set(tokens.filter((t) => t.startsWith('+')).map((t) => t.slice(1)));
   const excludes = tokens.filter((t) => t.startsWith('-')).map((t) => t.slice(1));
-  const includes = tokens.filter((t) => !t.startsWith('-'));
+  const includes = tokens.filter((t) => !t.startsWith('-') && !t.startsWith('+'));
   let out;
   if (includes.length > 0) {
     out = {};
     for (const f of includes) out[f] = doc[f];
+    for (const f of plusFields) out[f] = doc[f];
     if (!excludes.includes('_id') && doc._id !== undefined) out._id = doc._id;
   } else {
     out = { ...doc };
+    for (const hf of hiddenFields) {
+      if (!plusFields.has(hf)) delete out[hf];
+    }
     for (const f of excludes) delete out[f];
   }
   return out;
@@ -106,7 +133,7 @@ Room.exists = (filter) =>
 Room.findOne = (filter) =>
   makeQuery((opts) => {
     const found = store.rooms.find((r) => matchesFilter(r, filter));
-    return found ? applySelect(found, opts.select) : null;
+    return found ? applySelect(found, opts.select, ROOM_HIDDEN_FIELDS) : null;
   });
 
 Room.find = (filter) =>
@@ -118,7 +145,20 @@ Room.find = (filter) =>
     if (Number.isFinite(opts.limit)) {
       list = list.slice(0, opts.limit);
     }
-    return list.map((d) => applySelect(d, opts.select));
+    return list.map((d) => applySelect(d, opts.select, ROOM_HIDDEN_FIELDS));
+  });
+
+Room.findOneAndUpdate = (filter, update, options = {}) =>
+  makeQuery((opts) => {
+    const doc = store.rooms.find((r) => matchesFilter(r, filter));
+    if (!doc) return null;
+    const before = { ...doc };
+    if (update?.$pull?.oneTimeInvites?.tokenHash) {
+      const targetHash = update.$pull.oneTimeInvites.tokenHash;
+      doc.oneTimeInvites = (doc.oneTimeInvites || []).filter((i) => i.tokenHash !== targetHash);
+    }
+    if (update?.$set) Object.assign(doc, update.$set);
+    return applySelect(options.new === false ? before : doc, opts.select, ROOM_HIDDEN_FIELDS);
   });
 
 Room.deleteMany = async (filter) => {
@@ -126,6 +166,14 @@ Room.deleteMany = async (filter) => {
   store.rooms = store.rooms.filter((r) => !matchesFilter(r, filter));
   return { deletedCount: beforeLen - store.rooms.length };
 };
+
+Room.updateOne = (filter, update) =>
+  makeQuery(() => {
+    const doc = store.rooms.find((r) => matchesFilter(r, filter));
+    if (!doc) return { matchedCount: 0, modifiedCount: 0 };
+    if (update?.$set) Object.assign(doc, update.$set);
+    return { matchedCount: 1, modifiedCount: 1 };
+  });
 
 Message.create = async (data) => {
   const instance = new Message(data);
@@ -135,6 +183,20 @@ Message.create = async (data) => {
   return doc;
 };
 
+Message.findOne = (filter) =>
+  makeQuery((opts) => {
+    const found = store.messages.find((m) => matchesFilter(m, filter));
+    return found ? applySelect(found, opts.select, MESSAGE_HIDDEN_FIELDS) : null;
+  });
+
+Message.updateOne = (filter, update) =>
+  makeQuery(() => {
+    const doc = store.messages.find((m) => matchesFilter(m, filter));
+    if (!doc) return { matchedCount: 0, modifiedCount: 0 };
+    if (update?.$set) Object.assign(doc, update.$set);
+    return { matchedCount: 1, modifiedCount: 1 };
+  });
+
 Message.find = (filter) =>
   makeQuery((opts) => {
     let list = store.messages.filter((m) => matchesFilter(m, filter));
@@ -142,7 +204,7 @@ Message.find = (filter) =>
       list = [...list].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
     }
     list = list.slice(opts.skip, opts.skip + opts.limit);
-    return list.map((d) => applySelect(d, opts.select));
+    return list.map((d) => applySelect(d, opts.select, MESSAGE_HIDDEN_FIELDS));
   });
 
 Message.countDocuments = (filter) =>
@@ -800,5 +862,741 @@ describe('BokBok Comprehensive Security & Penetration Test Suite', () => {
     assert.throws(() => validateEnv({ MONGODB_URI: 'mongodb://localhost/test', CORS_ORIGIN: '*' }), /wildcard/);
     assert.throws(() => validateEnv({ MONGODB_URI: 'mongodb://localhost/test' }), /CORS_ORIGIN/);
     assert.throws(() => validateEnv({ MONGODB_URI: 'mongodb://localhost/test', CORS_ORIGIN: 'https://a.com', PORT: '99999' }), /PORT/);
+  });
+
+  it('25. Assigns distinct participantIds for duplicate nicknames and returns canonical _id in ack', async () => {
+    await Room.create({
+      roomName: 'Dup Name Room',
+      roomId: 'dupRoom12345',
+      isPrivate: false,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    const s1 = connectSocket(srv.baseUrl);
+    const s2 = connectSocket(srv.baseUrl);
+    await Promise.all([waitForEvent(s1, 'connect'), waitForEvent(s2, 'connect')]);
+
+    const joined1 = waitForEvent(s1, 'room_joined');
+    s1.emit('join_room', { roomId: 'dupRoom12345', senderName: 'Shadow' });
+    const j1 = await joined1;
+
+    const joined2 = waitForEvent(s2, 'room_joined');
+    s2.emit('join_room', { roomId: 'dupRoom12345', senderName: 'Shadow' });
+    const j2 = await joined2;
+
+    assert.ok(j1.participantId);
+    assert.ok(j2.participantId);
+    assert.notEqual(j1.participantId, j2.participantId);
+
+    const s2Recv = waitForEvent(s2, 'receive_message');
+    const ack = await emitWithAck(s1, 'send_message', {
+      roomId: 'dupRoom12345',
+      senderName: 'Shadow',
+      text: 'Hello twin',
+      clientMsgId: 'cmsg_1234',
+    });
+
+    assert.equal(ack.success, true);
+    assert.ok(ack.data._id);
+    assert.equal(ack.data.clientMsgId, 'cmsg_1234');
+    const received = await s2Recv;
+    assert.equal(received.participantId, j1.participantId);
+
+    s1.disconnect();
+    s2.disconnect();
+  });
+
+  it('26. Ghost Messages: hides expired ghost messages from REST history and purges + notifies via WS', async () => {
+    await Room.create({
+      roomName: 'Ghost Room',
+      roomId: 'ghostRoom123',
+      isPrivate: false,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    const s1 = connectSocket(srv.baseUrl);
+    await waitForEvent(s1, 'connect');
+    const joined = waitForEvent(s1, 'room_joined');
+    s1.emit('join_room', { roomId: 'ghostRoom123', senderName: 'Ghoster' });
+    await joined;
+
+    const ack = await emitWithAck(s1, 'send_message', {
+      roomId: 'ghostRoom123',
+      senderName: 'Ghoster',
+      text: 'Disappearing note',
+      ghostSeconds: 10,
+    });
+    assert.equal(ack.success, true);
+    assert.ok(ack.data.burnAt);
+
+    // Invalid ghostSeconds rejected
+    const badAck = await emitWithAck(s1, 'send_message', {
+      roomId: 'ghostRoom123',
+      senderName: 'Ghoster',
+      text: 'Bad timer',
+      ghostSeconds: 999,
+    });
+    assert.equal(badAck.success, false);
+
+    // Simulate expiry
+    store.messages[0].burnAt = new Date(Date.now() - 1000);
+
+    // REST GET excludes expired ghost message immediately
+    const histRes = await fetch(`${srv.baseUrl}/api/messages/ghostRoom123`);
+    assert.equal(histRes.status, 200);
+    const histJson = await histRes.json();
+    assert.equal(histJson.data.messages.length, 0);
+
+    // Purge notifies connected socket and deletes from DB
+    const expiredEvt = waitForEvent(s1, 'message_expired');
+    const purgedCount = await purgeExpiredGhostMessages(srv.io);
+    assert.equal(purgedCount, 1);
+    const evt = await expiredEvt;
+    assert.deepEqual(evt.messageIds, [String(ack.data._id)]);
+    assert.equal(store.messages.length, 0);
+
+    s1.disconnect();
+  });
+
+  it('27. Reactions: validates allowlist, toggles counts per participantId, and rejects non-members', async () => {
+    await Room.create({
+      roomName: 'React Room',
+      roomId: 'reactRoom123',
+      isPrivate: false,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    const s1 = connectSocket(srv.baseUrl);
+    const outsider = connectSocket(srv.baseUrl);
+    await Promise.all([waitForEvent(s1, 'connect'), waitForEvent(outsider, 'connect')]);
+    const joined = waitForEvent(s1, 'room_joined');
+    s1.emit('join_room', { roomId: 'reactRoom123', senderName: 'Alice' });
+    await joined;
+
+    const msgAck = await emitWithAck(s1, 'send_message', {
+      roomId: 'reactRoom123',
+      senderName: 'Alice',
+      text: 'React to me',
+    });
+
+    // Disallowed emoji rejected
+    const badEmoji = await emitWithAck(s1, 'toggle_reaction', {
+      roomId: 'reactRoom123',
+      messageId: msgAck.data._id,
+      emoji: '💩',
+    });
+    assert.equal(badEmoji.success, false);
+
+    // Non-member rejected
+    const outsiderAck = await emitWithAck(outsider, 'toggle_reaction', {
+      roomId: 'reactRoom123',
+      messageId: msgAck.data._id,
+      emoji: '🔥',
+    });
+    assert.equal(outsiderAck.success, false);
+
+    // Toggle on -> count 1, toggle off -> count 0
+    const onAck = await emitWithAck(s1, 'toggle_reaction', {
+      roomId: 'reactRoom123',
+      messageId: msgAck.data._id,
+      emoji: '🔥',
+    });
+    assert.equal(onAck.success, true);
+    assert.equal(onAck.data.reactions[0].count, 1);
+
+    const offAck = await emitWithAck(s1, 'toggle_reaction', {
+      roomId: 'reactRoom123',
+      messageId: msgAck.data._id,
+      emoji: '🔥',
+    });
+    assert.equal(offAck.success, true);
+    assert.equal(offAck.data.reactions.length, 0);
+
+    s1.disconnect();
+    outsider.disconnect();
+  });
+
+  it('28. Whispers: delivers receive_whisper strictly to recipient & sender without persisting to DB', async () => {
+    await Room.create({
+      roomName: 'Whisper Room',
+      roomId: 'whispRoom123',
+      isPrivate: false,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    const alice = connectSocket(srv.baseUrl);
+    const bob = connectSocket(srv.baseUrl);
+    const eve = connectSocket(srv.baseUrl);
+    await Promise.all([
+      waitForEvent(alice, 'connect'),
+      waitForEvent(bob, 'connect'),
+      waitForEvent(eve, 'connect'),
+    ]);
+
+    const jA = waitForEvent(alice, 'room_joined');
+    alice.emit('join_room', { roomId: 'whispRoom123', senderName: 'Alice' });
+    await jA;
+
+    const jB = waitForEvent(bob, 'room_joined');
+    bob.emit('join_room', { roomId: 'whispRoom123', senderName: 'Bob' });
+    const bobInfo = await jB;
+
+    const jE = waitForEvent(eve, 'room_joined');
+    eve.emit('join_room', { roomId: 'whispRoom123', senderName: 'Eve' });
+    await jE;
+
+    let eveSawWhisper = false;
+    eve.on('receive_whisper', () => {
+      eveSawWhisper = true;
+    });
+
+    const bobRecv = waitForEvent(bob, 'receive_whisper');
+    const wAck = await emitWithAck(alice, 'send_whisper', {
+      roomId: 'whispRoom123',
+      targetParticipantId: bobInfo.participantId,
+      text: 'psst secret note',
+    });
+
+    assert.equal(wAck.success, true);
+    const bobMsg = await bobRecv;
+    assert.equal(bobMsg.text, 'psst secret note');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(eveSawWhisper, false);
+    assert.equal(store.messages.length, 0);
+
+    alice.disconnect();
+    bob.disconnect();
+    eve.disconnect();
+  });
+
+  it('29. Mood & Icebreaker: validates mood enum and enforces icebreaker room cooldown', async () => {
+    await Room.create({
+      roomName: 'Vibe Room',
+      roomId: 'vibeRoom1234',
+      isPrivate: false,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    const s1 = connectSocket(srv.baseUrl);
+    await waitForEvent(s1, 'connect');
+    const joined = waitForEvent(s1, 'room_joined');
+    s1.emit('join_room', { roomId: 'vibeRoom1234', senderName: 'Alice' });
+    await joined;
+
+    const badMood = await emitWithAck(s1, 'set_room_mood', {
+      roomId: 'vibeRoom1234',
+      mood: 'HackedMood',
+    });
+    assert.equal(badMood.success, false);
+
+    const goodMood = await emitWithAck(s1, 'set_room_mood', {
+      roomId: 'vibeRoom1234',
+      mood: 'Deep Talk',
+    });
+    assert.equal(goodMood.success, true);
+    assert.equal(store.rooms[0].mood, 'Deep Talk');
+
+    const ice1 = await emitWithAck(s1, 'trigger_icebreaker', {
+      roomId: 'vibeRoom1234',
+      category: 'Fun',
+    });
+    assert.equal(ice1.success, true);
+    assert.equal(ice1.data.type, 'icebreaker');
+
+    const ice2 = await emitWithAck(s1, 'trigger_icebreaker', {
+      roomId: 'vibeRoom1234',
+      category: 'Fun',
+    });
+    assert.equal(ice2.success, false);
+    assert.match(ice2.message, /wait/i);
+
+    s1.disconnect();
+  });
+
+  it('30. Confession Wall template masks real nicknames server-side across messages and DB', async () => {
+    const isolated = await startTestServer();
+    try {
+      const createRes = await fetch(`${isolated.baseUrl}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          roomName: 'Secret Confessions',
+          expireHours: 2,
+          isPrivate: false,
+          template: 'confession',
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const { data: created } = await createRes.json();
+      assert.equal(created.template, 'confession');
+
+      const s1 = connectSocket(isolated.baseUrl);
+      await waitForEvent(s1, 'connect');
+      const joinedP = waitForEvent(s1, 'room_joined');
+      s1.emit('join_room', { roomId: created.roomId, senderName: 'RealIdentityBob' });
+      const joined = await joinedP;
+      assert.match(joined.senderName, /^Confessor #\d+/);
+
+      const msgAck = await emitWithAck(s1, 'send_message', {
+        roomId: created.roomId,
+        senderName: 'RealIdentityBob',
+        text: 'Nobody knows it was me',
+      });
+      assert.equal(msgAck.success, true);
+      assert.match(msgAck.data.senderName, /^Confessor #\d+/);
+      assert.equal(store.messages[0].senderName.includes('RealIdentityBob'), false);
+
+      s1.disconnect();
+    } finally {
+      await isolated.close();
+    }
+  });
+
+  it('31. Decision Battles & Challenges: enforces 1 anonymous vote per participant, strips voterIds, and draws challenges', async () => {
+    await Room.create({
+      roomName: 'Game Night',
+      roomId: 'gameRoom1234',
+      isPrivate: false,
+      template: 'game',
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    const s1 = connectSocket(srv.baseUrl);
+    const s2 = connectSocket(srv.baseUrl);
+    await Promise.all([waitForEvent(s1, 'connect'), waitForEvent(s2, 'connect')]);
+
+    const j1 = waitForEvent(s1, 'room_joined');
+    s1.emit('join_room', { roomId: 'gameRoom1234', senderName: 'P1' });
+    await j1;
+
+    const j2 = waitForEvent(s2, 'room_joined');
+    s2.emit('join_room', { roomId: 'gameRoom1234', senderName: 'P2' });
+    await j2;
+
+    const battleAck = await emitWithAck(s1, 'create_battle', {
+      roomId: 'gameRoom1234',
+      question: 'Best late night snack?',
+      options: ['Pizza', 'Tacos'],
+      durationSeconds: 60,
+    });
+    assert.equal(battleAck.success, true);
+    assert.equal(battleAck.data.type, 'poll');
+    assert.equal(battleAck.data.meta.voterIds, undefined);
+
+    const vote1 = await emitWithAck(s1, 'vote_battle', {
+      roomId: 'gameRoom1234',
+      messageId: battleAck.data._id,
+      optionId: 'opt_0',
+    });
+    assert.equal(vote1.success, true);
+    assert.equal(vote1.data.meta.options[0].votes, 1);
+    assert.equal(vote1.data.meta.voterIds, undefined);
+
+    // Double vote rejected
+    const dupVote = await emitWithAck(s1, 'vote_battle', {
+      roomId: 'gameRoom1234',
+      messageId: battleAck.data._id,
+      optionId: 'opt_1',
+    });
+    assert.equal(dupVote.success, false);
+
+    // Second participant votes
+    const vote2 = await emitWithAck(s2, 'vote_battle', {
+      roomId: 'gameRoom1234',
+      messageId: battleAck.data._id,
+      optionId: 'opt_1',
+    });
+    assert.equal(vote2.success, true);
+    assert.equal(vote2.data.meta.totalVotes, 2);
+
+    // Challenge draw
+    const chalAck = await emitWithAck(s2, 'draw_challenge', {
+      roomId: 'gameRoom1234',
+      kind: '60s Challenge',
+    });
+    assert.equal(chalAck.success, true);
+    assert.equal(chalAck.data.type, 'challenge');
+    assert.ok(chalAck.data.meta.expiresAt);
+
+    s1.disconnect();
+    s2.disconnect();
+  });
+
+  it('32. Q&A Stage: toggles question upvotes per participantId', async () => {
+    await Room.create({
+      roomName: 'AMA Room',
+      roomId: 'qaRoom123456',
+      isPrivate: false,
+      template: 'qa',
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    const s1 = connectSocket(srv.baseUrl);
+    await waitForEvent(s1, 'connect');
+    const j1 = waitForEvent(s1, 'room_joined');
+    s1.emit('join_room', { roomId: 'qaRoom123456', senderName: 'Asker' });
+    await j1;
+
+    const qAck = await emitWithAck(s1, 'send_message', {
+      roomId: 'qaRoom123456',
+      senderName: 'Asker',
+      text: 'How does BokBok expire rooms?',
+    });
+    assert.equal(qAck.data.type, 'qa');
+
+    const up1 = await emitWithAck(s1, 'upvote_question', {
+      roomId: 'qaRoom123456',
+      messageId: qAck.data._id,
+    });
+    assert.equal(up1.success, true);
+    assert.equal(up1.data.meta.upvotes, 1);
+
+    const up2 = await emitWithAck(s1, 'upvote_question', {
+      roomId: 'qaRoom123456',
+      messageId: qAck.data._id,
+    });
+    assert.equal(up2.success, true);
+    assert.equal(up2.data.meta.upvotes, 0);
+
+    s1.disconnect();
+  });
+
+  it('33. Room capacity limit rejects connections beyond maxParticipants', async () => {
+    await Room.create({
+      roomName: 'Tiny Room',
+      roomId: 'tinyRoom1234',
+      isPrivate: false,
+      maxParticipants: 2,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    const s1 = connectSocket(srv.baseUrl);
+    const s2 = connectSocket(srv.baseUrl);
+    const s3 = connectSocket(srv.baseUrl);
+    await Promise.all([
+      waitForEvent(s1, 'connect'),
+      waitForEvent(s2, 'connect'),
+      waitForEvent(s3, 'connect'),
+    ]);
+
+    const j1 = waitForEvent(s1, 'room_joined');
+    s1.emit('join_room', { roomId: 'tinyRoom1234', senderName: 'U1' });
+    await j1;
+
+    const j2 = waitForEvent(s2, 'room_joined');
+    s2.emit('join_room', { roomId: 'tinyRoom1234', senderName: 'U2' });
+    await j2;
+
+    const errP = waitForEvent(s3, 'error');
+    s3.emit('join_room', { roomId: 'tinyRoom1234', senderName: 'U3' });
+    const errEvt = await errP;
+    assert.match(errEvt.message, /capacity/i);
+
+    s1.disconnect();
+    s2.disconnect();
+    s3.disconnect();
+  });
+
+  it('34. Temporary Admin: verifies adminToken for lock/unlock & Burn Room Now while blocking impostors', async () => {
+    const isolated = await startTestServer();
+    try {
+      const createRes = await fetch(`${isolated.baseUrl}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roomName: 'Host Vault', expireHours: 2, isPrivate: true }),
+      });
+      assert.equal(createRes.status, 201);
+      const { data } = await createRes.json();
+      assert.ok(data.adminToken);
+
+      // Lookup never leaks hashes
+      const getRes = await fetch(`${isolated.baseUrl}/api/rooms/${data.roomId}`);
+      const getJson = await getRes.json();
+      assert.equal(getJson.data.adminTokenHash, undefined);
+
+      // Impostor lock fails (403)
+      const badLock = await fetch(`${isolated.baseUrl}/api/rooms/${data.roomId}/lock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-admin-token': 'wrong-token' },
+        body: JSON.stringify({ locked: true }),
+      });
+      assert.equal(badLock.status, 403);
+
+      // Host locks room (200)
+      const okLock = await fetch(`${isolated.baseUrl}/api/rooms/${data.roomId}/lock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-admin-token': data.adminToken },
+        body: JSON.stringify({ locked: true }),
+      });
+      assert.equal(okLock.status, 200);
+
+      // Locked room blocks new socket join
+      const intruder = connectSocket(isolated.baseUrl);
+      await waitForEvent(intruder, 'connect');
+      const errP = waitForEvent(intruder, 'error');
+      intruder.emit('join_room', { roomId: data.roomId, senderName: 'LateJoiner' });
+      assert.match((await errP).message, /locked/i);
+      intruder.disconnect();
+
+      // Host burns room -> deletes room & messages immediately
+      await Message.create({ roomId: data.roomId, senderName: 'Host', text: 'temp' });
+      const burnRes = await fetch(`${isolated.baseUrl}/api/rooms/${data.roomId}`, {
+        method: 'DELETE',
+        headers: { 'x-admin-token': data.adminToken },
+      });
+      assert.equal(burnRes.status, 200);
+      assert.equal(store.rooms.length, 0);
+      assert.equal(store.messages.length, 0);
+    } finally {
+      await isolated.close();
+    }
+  });
+
+  it('35. Passcode & One-Time Invites: blocks history/join without ticket and enforces single-use invite redemption', async () => {
+    const isolated = await startTestServer();
+    try {
+      const createRes = await fetch(`${isolated.baseUrl}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          roomName: 'Passcode Room',
+          expireHours: 2,
+          isPrivate: true,
+          passcode: 'hunter22',
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const { data } = await createRes.json();
+      assert.equal(data.hasPasscode, true);
+      assert.ok(data.accessTicket);
+
+      // GET /messages without ticket -> 401
+      const unauthHist = await fetch(`${isolated.baseUrl}/api/messages/${data.roomId}`);
+      assert.equal(unauthHist.status, 401);
+
+      // Wrong passcode -> 401
+      const badPass = await fetch(`${isolated.baseUrl}/api/rooms/${data.roomId}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'wrongpass' }),
+      });
+      assert.equal(badPass.status, 401);
+
+      // Correct passcode -> 200 + valid ticket
+      const okPass = await fetch(`${isolated.baseUrl}/api/rooms/${data.roomId}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'hunter22' }),
+      });
+      assert.equal(okPass.status, 200);
+      const { data: ticketData } = await okPass.json();
+      const authedHist = await fetch(`${isolated.baseUrl}/api/messages/${data.roomId}`, {
+        headers: { 'x-room-ticket': ticketData.accessTicket },
+      });
+      assert.equal(authedHist.status, 200);
+
+      // Host generates 1-time invite link
+      const invRes = await fetch(`${isolated.baseUrl}/api/rooms/${data.roomId}/invites`, {
+        method: 'POST',
+        headers: { 'x-admin-token': data.adminToken },
+      });
+      assert.equal(invRes.status, 201);
+      const { data: invData } = await invRes.json();
+
+      // First redemption succeeds; second fails
+      const firstUse = await fetch(`${isolated.baseUrl}/api/rooms/${data.roomId}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ inviteToken: invData.inviteToken }),
+      });
+      assert.equal(firstUse.status, 200);
+
+      const secondUse = await fetch(`${isolated.baseUrl}/api/rooms/${data.roomId}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ inviteToken: invData.inviteToken }),
+      });
+      assert.equal(secondUse.status, 401);
+    } finally {
+      await isolated.close();
+    }
+  });
+
+  it('36. Suspicious link detection blocks unsafe schemes/IPs/spoofs and flags shorteners', async () => {
+    await Room.create({
+      roomName: 'Link Safety',
+      roomId: 'linkSafe1234',
+      isPrivate: false,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    const s1 = connectSocket(srv.baseUrl);
+    const s2 = connectSocket(srv.baseUrl);
+    await Promise.all([waitForEvent(s1, 'connect'), waitForEvent(s2, 'connect')]);
+    const j1 = waitForEvent(s1, 'room_joined');
+    s1.emit('join_room', { roomId: 'linkSafe1234', senderName: 'Checker1' });
+    await j1;
+    const j2 = waitForEvent(s2, 'room_joined');
+    s2.emit('join_room', { roomId: 'linkSafe1234', senderName: 'Checker2' });
+    await j2;
+
+    for (const badText of [
+      'Click javascript:alert(1)',
+      'Login at http://192.168.1.50/admin',
+    ]) {
+      const ack = await emitWithAck(s1, 'send_message', {
+        roomId: 'linkSafe1234',
+        senderName: 'Checker1',
+        text: badText,
+      });
+      assert.equal(ack.success, false);
+    }
+
+    for (const badText of [
+      'Verify https://google.com@evil.example/login',
+      'Check https://xn--pple-43d.com',
+    ]) {
+      const ack = await emitWithAck(s2, 'send_message', {
+        roomId: 'linkSafe1234',
+        senderName: 'Checker2',
+        text: badText,
+      });
+      assert.equal(ack.success, false);
+    }
+
+    const shortAck = await emitWithAck(s1, 'send_message', {
+      roomId: 'linkSafe1234',
+      senderName: 'Checker1',
+      text: 'See https://bit.ly/demo-link',
+    });
+    assert.equal(shortAck.success, true);
+    assert.equal(shortAck.data.meta.linkWarning, true);
+
+    s1.disconnect();
+    s2.disconnect();
+  });
+
+  it('37. Abuse reporting deduplicates per participantId and auto-hides message on threshold', async () => {
+    await Room.create({
+      roomName: 'Mod Room',
+      roomId: 'modRoom12345',
+      isPrivate: false,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    const s1 = connectSocket(srv.baseUrl);
+    const s2 = connectSocket(srv.baseUrl);
+    const s3 = connectSocket(srv.baseUrl);
+    await Promise.all([
+      waitForEvent(s1, 'connect'),
+      waitForEvent(s2, 'connect'),
+      waitForEvent(s3, 'connect'),
+    ]);
+
+    for (const [sock, name] of [
+      [s1, 'Author'],
+      [s2, 'Reporter1'],
+      [s3, 'Reporter2'],
+    ]) {
+      const jp = waitForEvent(sock, 'room_joined');
+      sock.emit('join_room', { roomId: 'modRoom12345', senderName: name });
+      await jp;
+    }
+
+    const msgAck = await emitWithAck(s1, 'send_message', {
+      roomId: 'modRoom12345',
+      senderName: 'Author',
+      text: 'Spammy message',
+    });
+
+    // Self-report blocked
+    const selfRep = await emitWithAck(s1, 'report_message', {
+      roomId: 'modRoom12345',
+      messageId: msgAck.data._id,
+    });
+    assert.equal(selfRep.success, false);
+
+    // First report does not hide yet (3 active users -> threshold 2)
+    const rep1 = await emitWithAck(s2, 'report_message', {
+      roomId: 'modRoom12345',
+      messageId: msgAck.data._id,
+    });
+    assert.equal(rep1.success, true);
+    assert.equal(rep1.data.hidden, false);
+
+    // Duplicate report by same user blocked
+    const dupRep = await emitWithAck(s2, 'report_message', {
+      roomId: 'modRoom12345',
+      messageId: msgAck.data._id,
+    });
+    assert.equal(dupRep.success, false);
+
+    // Second unique reporter triggers hide + WS broadcast & REST exclusion
+    const hiddenEvtP = waitForEvent(s1, 'message_hidden');
+    const rep2 = await emitWithAck(s3, 'report_message', {
+      roomId: 'modRoom12345',
+      messageId: msgAck.data._id,
+    });
+    assert.equal(rep2.success, true);
+    assert.equal(rep2.data.hidden, true);
+    const hiddenEvt = await hiddenEvtP;
+    assert.equal(hiddenEvt.messageId, String(msgAck.data._id));
+
+    const histRes = await fetch(`${srv.baseUrl}/api/messages/modRoom12345`);
+    const histJson = await histRes.json();
+    assert.equal(histJson.data.messages.length, 0);
+
+    s1.disconnect();
+    s2.disconnect();
+    s3.disconnect();
+  });
+
+  it('38. E2EE private rooms require IV and store opaque ciphertext without server-side profanity mutation', async () => {
+    const isolated = await startTestServer();
+    try {
+      const createRes = await fetch(`${isolated.baseUrl}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          roomName: 'Zero Knowledge',
+          expireHours: 2,
+          isPrivate: true,
+          isE2EE: true,
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const { data } = await createRes.json();
+      assert.equal(data.isE2EE, true);
+
+      const s1 = connectSocket(isolated.baseUrl);
+      await waitForEvent(s1, 'connect');
+      const jp = waitForEvent(s1, 'room_joined');
+      s1.emit('join_room', { roomId: data.roomId, senderName: 'CryptoUser' });
+      const joined = await jp;
+      assert.equal(joined.isE2EE, true);
+
+      // Missing IV rejected
+      const noIvAck = await emitWithAck(s1, 'send_message', {
+        roomId: data.roomId,
+        senderName: 'CryptoUser',
+        text: 'ciphertextOnly',
+      });
+      assert.equal(noIvAck.success, false);
+
+      // Valid ciphertext + IV stored verbatim
+      const okAck = await emitWithAck(s1, 'send_message', {
+        roomId: data.roomId,
+        senderName: 'CryptoUser',
+        text: 'SGVsbG8tdGhpcy1pcy1vcGFxdWUtY2lwaGVydGV4dA',
+        iv: 'MTIzNDU2Nzg5MDEy',
+      });
+      assert.equal(okAck.success, true);
+      assert.equal(okAck.data.iv, 'MTIzNDU2Nzg5MDEy');
+      assert.equal(store.messages[0].text, 'SGVsbG8tdGhpcy1pcy1vcGFxdWUtY2lwaGVydGV4dA');
+
+      s1.disconnect();
+    } finally {
+      await isolated.close();
+    }
   });
 });

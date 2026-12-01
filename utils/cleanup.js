@@ -1,9 +1,11 @@
 const mongoose = require('mongoose');
 const Room = require('../models/Room');
 const Message = require('../models/Message');
+const { purgeExpiredGhostMessages } = require('../services/messageService');
 const { logSecurityEvent } = require('./securityLogger');
 
 let isCleaning = false;
+let isPurgingGhosts = false;
 
 /**
  * Finds all expired rooms, deletes their messages, then deletes the rooms.
@@ -73,24 +75,51 @@ async function cleanupExpiredRooms() {
   }
 }
 
-/**
- * Starts the cleanup interval. Returns the interval handle for clean shutdown.
- * @param {number} intervalMs - How often to run (default: 60 000ms / 1 min)
- */
-async function startCleanupJob(intervalMs = 60_000) {
+async function runGhostPurge(io) {
+  if (isPurgingGhosts) return;
+  isPurgingGhosts = true;
   try {
-    await Room.collection.dropIndex('expiresAt_1');
-  } catch {
-    // Index doesn't exist — fine
+    await purgeExpiredGhostMessages(io);
+  } catch (err) {
+    logSecurityEvent({
+      level: 'error',
+      category: 'cleanup',
+      event: 'GHOST_PURGE_ERROR',
+      detail: err.message,
+    });
+  } finally {
+    isPurgingGhosts = false;
   }
+}
 
+/**
+ * Starts the cleanup and ghost-message purge intervals.
+ * Returns a stoppable handle (also compatible with clearInterval if timer is ignored).
+ * @param {number} intervalMs - How often to run room cleanup (default: 60 000ms / 1 min)
+ * @param {import('socket.io').Server|null} io - Socket.IO server for live ghost burn broadcasts
+ */
+async function startCleanupJob(intervalMs = 60_000, io = null) {
   cleanupExpiredRooms();
 
   const timer = setInterval(cleanupExpiredRooms, intervalMs);
   if (typeof timer.unref === 'function') {
     timer.unref();
   }
-  return timer;
+
+  let ghostTimer = null;
+  if (io) {
+    ghostTimer = setInterval(() => runGhostPurge(io), 5_000);
+    if (typeof ghostTimer.unref === 'function') {
+      ghostTimer.unref();
+    }
+  }
+
+  return {
+    stop() {
+      clearInterval(timer);
+      if (ghostTimer) clearInterval(ghostTimer);
+    },
+  };
 }
 
-module.exports = { startCleanupJob, cleanupExpiredRooms };
+module.exports = { startCleanupJob, cleanupExpiredRooms, runGhostPurge };

@@ -2,7 +2,8 @@ const express = require('express');
 const mongoose = require('mongoose');
 const Message = require('../models/Message');
 const Room = require('../models/Room');
-const { createRoomMessage } = require('../services/messageService');
+const { createRoomMessage, serializeMessage } = require('../services/messageService');
+const { verifyRoomAccessTicket } = require('../utils/cryptoTokens');
 const {
   validateRoomId,
   validateMessagePayload,
@@ -38,13 +39,16 @@ function createMessagesRouter(limiters) {
       const { page, limit } = pageCheck.value;
       const skip = (page - 1) * limit;
 
-      // Verify room exists and is not expired before exposing message history
-      const roomExists = await Room.exists({
+      // Verify room exists, is not expired, and passes passcode gate before exposing message history
+      const room = await Room.findOne({
         roomId,
         expiresAt: mongoose.trusted({ $gt: new Date() }),
-      }).maxTimeMS(5000);
+      })
+        .select('roomId +passcodeHash -_id')
+        .maxTimeMS(5000)
+        .lean();
 
-      if (!roomExists) {
+      if (!room) {
         return res.status(404).json({
           success: false,
           message: 'Room not found or has expired.',
@@ -52,22 +56,40 @@ function createMessagesRouter(limiters) {
         });
       }
 
+      if (room.passcodeHash) {
+        const ticket = req.headers['x-room-ticket'];
+        if (!verifyRoomAccessTicket(ticket, roomId)) {
+          return res.status(401).json({
+            success: false,
+            message: 'Room passcode verification required.',
+            data: null,
+          });
+        }
+      }
+
+      const now = new Date();
+      const activeMsgFilter = {
+        roomId,
+        isHidden: mongoose.trusted({ $ne: true }),
+        $or: mongoose.trusted([{ burnAt: null }, { burnAt: { $gt: now } }]),
+      };
+
       const [messages, total] = await Promise.all([
-        Message.find({ roomId })
+        Message.find(activeMsgFilter)
           .sort({ createdAt: -1 })
           .skip(skip)
           .limit(limit)
-          .select('-_id -__v')
+          .select('-__v')
           .maxTimeMS(5000)
           .lean(),
-        Message.countDocuments({ roomId }).maxTimeMS(5000),
+        Message.countDocuments(activeMsgFilter).maxTimeMS(5000),
       ]);
 
       return res.status(200).json({
         success: true,
         message: 'Messages fetched successfully.',
         data: {
-          messages,
+          messages: messages.map(serializeMessage),
           pagination: {
             page,
             limit,
@@ -112,6 +134,30 @@ function createMessagesRouter(limiters) {
       const roomId = roomCheck.value;
       const { senderName, text } = bodyCheck.value;
 
+      const room = await Room.findOne({
+        roomId,
+        expiresAt: mongoose.trusted({ $gt: new Date() }),
+      })
+        .select('roomId +passcodeHash isLocked -_id')
+        .maxTimeMS(5000)
+        .lean();
+
+      if (!room) {
+        return res.status(404).json({
+          success: false,
+          message: 'Room not found or has expired.',
+          data: null,
+        });
+      }
+
+      if (room.passcodeHash && !verifyRoomAccessTicket(req.headers['x-room-ticket'], roomId)) {
+        return res.status(401).json({
+          success: false,
+          message: 'Room passcode verification required.',
+          data: null,
+        });
+      }
+
       const result = await createRoomMessage({ roomId, senderName, text });
       if (!result.ok) {
         return res.status(result.status).json({
@@ -120,6 +166,9 @@ function createMessagesRouter(limiters) {
           data: null,
         });
       }
+
+      const io = req.app.get('io');
+      io?.to(roomId).emit('receive_message', result.data);
 
       return res.status(201).json({
         success: true,
