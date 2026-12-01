@@ -4,14 +4,19 @@ const messageSchema = new mongoose.Schema({
   roomId: {
     type: String,
     required: true,
+    maxlength: 32,
   },
   senderName: {
     type: String,
     required: true,
+    trim: true,
+    maxlength: 30,
   },
   text: {
     type: String,
     required: true,
+    trim: true,
+    maxlength: 500,
   },
   createdAt: {
     type: Date,

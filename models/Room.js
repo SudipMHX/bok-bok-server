@@ -5,11 +5,13 @@ const roomSchema = new mongoose.Schema({
     type: String,
     required: true,
     trim: true,
+    maxlength: 60,
   },
   roomId: {
     type: String,
     required: true,
     unique: true,
+    maxlength: 32,
   },
   isPrivate: {
     type: Boolean,
@@ -26,7 +28,7 @@ const roomSchema = new mongoose.Schema({
   },
 });
 
-// Compound index: covers GET /api/rooms/public (filter by isPrivate, sort by createdAt)
-roomSchema.index({ isPrivate: 1, createdAt: -1 });
+// Compound index: covers GET /api/rooms/public (filter by isPrivate + expiresAt, sort by createdAt)
+roomSchema.index({ isPrivate: 1, expiresAt: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Room', roomSchema);

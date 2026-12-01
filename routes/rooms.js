@@ -1,128 +1,177 @@
 const express = require('express');
-const router = express.Router();
-const rateLimit = require('express-rate-limit');
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 const Room = require('../models/Room');
 const Message = require('../models/Message');
+const { validateCreateRoomPayload, validateRoomId } = require('../utils/validators');
+const { logSecurityEvent } = require('../utils/securityLogger');
 
-// Rate limiter: max 5 room creations per IP per hour
-const createRoomLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000,
-  max: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  handler: (_req, res) => {
-    res.status(429).json({
-      success: false,
-      message: 'Too many rooms created from this IP. Please try again after an hour.',
-      data: null,
-    });
-  },
-});
+function createRoomsRouter(limiters) {
+  const router = express.Router();
 
-// POST /api/rooms - Create a new room
-router.post('/', createRoomLimiter, async (req, res) => {
-  try {
-    const { roomName, expireHours, isPrivate } = req.body;
+  // POST /api/rooms - Create a new room
+  router.post('/', limiters.createRoomLimiter, async (req, res) => {
+    try {
+      const check = validateCreateRoomPayload(req.body);
+      if (!check.valid) {
+        logSecurityEvent({
+          level: 'warn',
+          category: 'validation',
+          event: 'INVALID_CREATE_ROOM_INPUT',
+          ip: req.ip,
+          detail: check.error,
+        });
+        return res.status(400).json({ success: false, message: check.error, data: null });
+      }
 
-    if (!roomName || typeof roomName !== 'string' || roomName.trim() === '') {
-      return res.status(400).json({ success: false, message: 'roomName is required.', data: null });
-    }
-    if (roomName.trim().length > 60) {
-      return res.status(400).json({ success: false, message: 'roomName must be 60 characters or less.', data: null });
-    }
+      const { roomName, expireHours, isPrivate } = check.value;
 
-    const hours = Number(expireHours);
-    if (!expireHours || isNaN(hours) || hours < 1 || hours > 24) {
-      return res.status(400).json({
-        success: false,
-        message: 'expireHours must be a number between 1 and 24.',
-        data: null,
+      // High-entropy CSPRNG URL-safe ID: 128-bit for private rooms, 96-bit for public rooms
+      const byteLength = isPrivate ? 16 : 12;
+      const roomId = crypto.randomBytes(byteLength).toString('base64url');
+      const expiresAt = new Date(Date.now() + expireHours * 60 * 60 * 1000);
+
+      const room = await Room.create({
+        roomName,
+        roomId,
+        isPrivate,
+        expiresAt,
       });
+
+      return res.status(201).json({
+        success: true,
+        message: 'Room created successfully.',
+        data: {
+          roomName: room.roomName,
+          roomId: room.roomId,
+          isPrivate: room.isPrivate,
+          createdAt: room.createdAt,
+          expiresAt: room.expiresAt,
+        },
+      });
+    } catch (err) {
+      logSecurityEvent({
+        level: 'error',
+        category: 'database',
+        event: 'CREATE_ROOM_ERROR',
+        ip: req.ip,
+        detail: err.message,
+      });
+      return res.status(500).json({ success: false, message: 'Internal server error.', data: null });
     }
+  });
 
-    const roomId = crypto.randomBytes(3).toString('hex'); // 6-char hex
-    const expiresAt = new Date(Date.now() + hours * 60 * 60 * 1000);
+  // GET /api/rooms/public - List active public rooms with live userCount and totalJoined
+  router.get('/public', limiters.publicRoomsLimiter, async (req, res) => {
+    try {
+      const io = req.app.get('io');
+      const now = new Date();
 
-    const room = await Room.create({
-      roomName: roomName.trim(),
-      roomId,
-      isPrivate: Boolean(isPrivate),
-      expiresAt,
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: 'Room created successfully.',
-      data: room,
-    });
-  } catch (err) {
-    console.error('POST /api/rooms error:', err);
-    return res.status(500).json({ success: false, message: 'Internal server error.', data: null });
-  }
-});
-
-// GET /api/rooms/public - List all public rooms with live userCount and totalJoined
-router.get('/public', async (req, res) => {
-  try {
-    const io = req.app.get('io');
-
-    // Fetch rooms and totalJoined counts in parallel
-    const [rooms, joinedCounts] = await Promise.all([
-      Room.find({ isPrivate: false })
+      const rooms = await Room.find({
+        isPrivate: false,
+        expiresAt: mongoose.trusted({ $gt: now }),
+      })
         .select('roomName roomId expiresAt -_id')
         .sort({ createdAt: -1 })
-        .lean(),
-      // Single aggregation: group messages by roomId → count distinct senderNames
-      Message.aggregate([
-        { $group: { _id: '$roomId', senders: { $addToSet: '$senderName' } } },
-        { $project: { _id: 1, totalJoined: { $size: '$senders' } } },
-      ]),
-    ]);
+        .limit(100)
+        .maxTimeMS(5000)
+        .lean();
 
-    // Build a lookup map: roomId → totalJoined
-    const joinedMap = new Map(joinedCounts.map((r) => [r._id, r.totalJoined]));
+      const publicRoomIds = rooms.map((r) => r.roomId);
+      let joinedMap = new Map();
 
-    const roomsWithStats = rooms.map((room) => ({
-      ...room,
-      userCount: io?.sockets.adapter.rooms.get(room.roomId)?.size ?? 0,
-      totalJoined: joinedMap.get(room.roomId) ?? 0,
-    }));
+      if (publicRoomIds.length > 0) {
+        const joinedCounts = await Message.aggregate([
+          { $match: { roomId: { $in: publicRoomIds } } },
+          { $group: { _id: '$roomId', senders: { $addToSet: '$senderName' } } },
+          { $project: { _id: 1, totalJoined: { $size: '$senders' } } },
+        ]).option({ maxTimeMS: 5000 });
 
-    return res.status(200).json({
-      success: true,
-      message: 'Public rooms fetched successfully.',
-      data: roomsWithStats,
-    });
-  } catch (err) {
-    console.error('GET /api/rooms/public error:', err);
-    return res.status(500).json({ success: false, message: 'Internal server error.', data: null });
-  }
-});
+        joinedMap = new Map(joinedCounts.map((r) => [r._id, r.totalJoined]));
+      }
 
-// GET /api/rooms/:roomId - Get a single room by roomId
-router.get('/:roomId', async (req, res) => {
-  try {
-    const { roomId } = req.params;
+      const roomsWithStats = rooms.map((room) => ({
+        ...room,
+        userCount: io?.sockets.adapter.rooms.get(room.roomId)?.size ?? 0,
+        totalJoined: joinedMap.get(room.roomId) ?? 0,
+      }));
 
-    const [room, uniqueNicknames] = await Promise.all([
-      Room.findOne({ roomId }).select('-_id -__v').lean(),
-      Message.distinct('senderName', { roomId }),
-    ]);
-
-    if (!room) {
-      return res.status(404).json({ success: false, message: 'Room not found.', data: null });
+      return res.status(200).json({
+        success: true,
+        message: 'Public rooms fetched successfully.',
+        data: roomsWithStats,
+      });
+    } catch (err) {
+      logSecurityEvent({
+        level: 'error',
+        category: 'database',
+        event: 'PUBLIC_ROOMS_ERROR',
+        ip: req.ip,
+        detail: err.message,
+      });
+      return res.status(500).json({ success: false, message: 'Internal server error.', data: null });
     }
+  });
 
-    return res.status(200).json({
-      success: true,
-      message: 'Room found.',
-      data: { ...room, totalJoined: uniqueNicknames.length },
-    });
-  } catch (err) {
-    console.error('GET /api/rooms/:roomId error:', err);
-    return res.status(500).json({ success: false, message: 'Internal server error.', data: null });
-  }
-});
+  // GET /api/rooms/:roomId - Get a single active room by roomId
+  router.get('/:roomId', limiters.roomLookupLimiter, async (req, res) => {
+    try {
+      const roomCheck = validateRoomId(req.params.roomId);
+      if (!roomCheck.valid) {
+        logSecurityEvent({
+          level: 'warn',
+          category: 'validation',
+          event: 'INVALID_ROOM_ID_LOOKUP',
+          ip: req.ip,
+          detail: roomCheck.error,
+        });
+        return res.status(400).json({ success: false, message: roomCheck.error, data: null });
+      }
 
-module.exports = router;
+      const roomId = roomCheck.value;
+      const room = await Room.findOne({
+        roomId,
+        expiresAt: mongoose.trusted({ $gt: new Date() }),
+      })
+        .select('-_id -__v')
+        .maxTimeMS(5000)
+        .lean();
+
+      if (!room) {
+        logSecurityEvent({
+          level: 'info',
+          category: 'access',
+          event: 'ROOM_NOT_FOUND_OR_EXPIRED',
+          ip: req.ip,
+          roomId,
+        });
+        return res.status(404).json({
+          success: false,
+          message: 'Room not found or has expired.',
+          data: null,
+        });
+      }
+
+      const uniqueNicknames = await Message.distinct('senderName', { roomId }).maxTimeMS(5000);
+
+      return res.status(200).json({
+        success: true,
+        message: 'Room found.',
+        data: { ...room, totalJoined: uniqueNicknames.length },
+      });
+    } catch (err) {
+      logSecurityEvent({
+        level: 'error',
+        category: 'database',
+        event: 'GET_ROOM_ERROR',
+        ip: req.ip,
+        detail: err.message,
+      });
+      return res.status(500).json({ success: false, message: 'Internal server error.', data: null });
+    }
+  });
+
+  return router;
+}
+
+module.exports = createRoomsRouter;
