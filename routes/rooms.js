@@ -15,6 +15,7 @@ const {
   signRoomAccessTicket,
 } = require('../utils/cryptoTokens');
 const { logSecurityEvent } = require('../utils/securityLogger');
+const { recordDailyMetric, recordSystemEvent } = require('../services/analyticsService');
 
 function createRoomsRouter(limiters) {
   const router = express.Router();
@@ -83,6 +84,7 @@ function createRoomsRouter(limiters) {
           { _id: ownerUserId },
           {
             $inc: { 'stats.roomsCreated': 1 },
+            $set: { lastActiveAt: new Date() },
             $push: {
               recentRooms: {
                 $each: [
@@ -101,6 +103,21 @@ function createRoomsRouter(limiters) {
           }
         ).then(null, () => {});
       }
+
+      recordDailyMetric({
+        roomsCreated: 1,
+        ...(room.isPrivate ? { privateRoomsCreated: 1 } : { publicRoomsCreated: 1 }),
+        ...(room.isE2EE ? { e2eeRoomsCreated: 1 } : {}),
+      }).catch(() => {});
+      recordSystemEvent({
+        level: 'info',
+        category: 'room',
+        event: 'ROOM_CREATED',
+        actorUserId: ownerUserId ? String(ownerUserId) : null,
+        roomId: room.roomId,
+        ip: req.ip,
+        detail: `${room.template} room "${room.roomName}" (${room.isPrivate ? 'private' : 'public'})`,
+      }).catch(() => {});
 
       return res.status(201).json({
         success: true,
@@ -500,6 +517,13 @@ function createRoomsRouter(limiters) {
         ip: req.ip,
         roomId,
       });
+      recordSystemEvent({
+        level: 'info',
+        category: 'room',
+        event: 'ROOM_BURNED_BY_HOST',
+        roomId,
+        ip: req.ip,
+      }).catch(() => {});
 
       return res.status(200).json({
         success: true,

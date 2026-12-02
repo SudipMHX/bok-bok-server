@@ -1,9 +1,19 @@
 const crypto = require('crypto');
+const jwt = require('jsonwebtoken');
 
-// Per-process ephemeral HMAC key for short-lived room access tickets & user auth tokens
+// Per-process fallback ephemeral keys when env secrets are not explicitly provided
 const TICKET_SECRET = process.env.ROOM_TICKET_SECRET || crypto.randomBytes(32).toString('hex');
-const AUTH_SECRET = process.env.AUTH_TOKEN_SECRET || TICKET_SECRET;
-const AUTH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const JWT_ACCESS_SECRET =
+  process.env.JWT_ACCESS_SECRET || process.env.AUTH_TOKEN_SECRET || TICKET_SECRET;
+const JWT_REFRESH_SECRET =
+  process.env.JWT_REFRESH_SECRET ||
+  process.env.AUTH_TOKEN_SECRET ||
+  crypto.createHash('sha256').update(`${TICKET_SECRET}:refresh`).digest('hex');
+
+const ACCESS_TOKEN_TTL = process.env.JWT_ACCESS_TTL || '15m';
+const REFRESH_TOKEN_TTL = process.env.JWT_REFRESH_TTL || '7d';
+const REFRESH_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const ADMIN_TTL = '12h';
 
 function generateRandomToken(byteLength = 24) {
   return crypto.randomBytes(byteLength).toString('base64url');
@@ -62,33 +72,131 @@ function verifyRoomAccessTicket(ticket, expectedRoomId) {
   return safeEqualHex(sig, expectedSig);
 }
 
-function signUserAuthToken(userId, username) {
-  const payloadObj = {
-    uid: String(userId),
-    u: String(username),
-    exp: Date.now() + AUTH_TTL_MS,
-  };
-  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payloadB64).digest('base64url');
-  return `${payloadB64}.${sig}`;
+function signUserAuthToken(userId, username, role = 'user') {
+  return jwt.sign(
+    {
+      sub: String(userId),
+      u: String(username),
+      role: role === 'admin' ? 'admin' : 'user',
+      typ: 'access',
+    },
+    JWT_ACCESS_SECRET,
+    { algorithm: 'HS256', expiresIn: ACCESS_TOKEN_TTL }
+  );
 }
 
 function verifyUserAuthToken(token) {
-  if (typeof token !== 'string') return null;
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [payloadB64, sig] = parts;
-  if (!payloadB64 || !sig) return null;
-  const expectedSig = crypto
-    .createHmac('sha256', AUTH_SECRET)
-    .update(payloadB64)
-    .digest('base64url');
-  if (!safeEqualHex(sig, expectedSig)) return null;
+  if (typeof token !== 'string' || !token.trim()) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
-    if (!parsed || typeof parsed.uid !== 'string' || typeof parsed.u !== 'string') return null;
-    if (!Number.isFinite(parsed.exp) || parsed.exp <= Date.now()) return null;
-    return { userId: parsed.uid, username: parsed.u };
+    const decoded = jwt.verify(token, JWT_ACCESS_SECRET, { algorithms: ['HS256'] });
+    if (
+      !decoded ||
+      typeof decoded !== 'object' ||
+      decoded.typ !== 'access' ||
+      typeof decoded.sub !== 'string' ||
+      typeof decoded.u !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      userId: decoded.sub,
+      username: decoded.u,
+      role: decoded.role === 'admin' ? 'admin' : 'user',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function signUserRefreshToken(userId, username, role = 'user', tokenId = crypto.randomUUID()) {
+  const refreshToken = jwt.sign(
+    {
+      sub: String(userId),
+      u: String(username),
+      role: role === 'admin' ? 'admin' : 'user',
+      jti: String(tokenId),
+      typ: 'refresh',
+    },
+    JWT_REFRESH_SECRET,
+    { algorithm: 'HS256', expiresIn: REFRESH_TOKEN_TTL }
+  );
+  return {
+    refreshToken,
+    tokenId: String(tokenId),
+    expiresAt: new Date(Date.now() + REFRESH_TOKEN_TTL_MS),
+  };
+}
+
+function verifyUserRefreshToken(token) {
+  if (typeof token !== 'string' || !token.trim()) return null;
+  try {
+    const decoded = jwt.verify(token, JWT_REFRESH_SECRET, { algorithms: ['HS256'] });
+    if (
+      !decoded ||
+      typeof decoded !== 'object' ||
+      decoded.typ !== 'refresh' ||
+      typeof decoded.sub !== 'string' ||
+      typeof decoded.jti !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      userId: decoded.sub,
+      username: typeof decoded.u === 'string' ? decoded.u : '',
+      role: decoded.role === 'admin' ? 'admin' : 'user',
+      tokenId: decoded.jti,
+      exp: decoded.exp,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function signAdminPanelToken(label = 'AdminKey') {
+  return jwt.sign(
+    {
+      adm: true,
+      lbl: String(label).slice(0, 32),
+      typ: 'admin_panel',
+    },
+    JWT_ACCESS_SECRET,
+    { algorithm: 'HS256', expiresIn: ADMIN_TTL }
+  );
+}
+
+function verifyAdminPanelToken(token) {
+  if (typeof token !== 'string' || !token.trim()) return null;
+  try {
+    const decoded = jwt.verify(token, JWT_ACCESS_SECRET, { algorithms: ['HS256'] });
+    if (!decoded || typeof decoded !== 'object' || decoded.typ !== 'admin_panel' || decoded.adm !== true) {
+      return null;
+    }
+    return { label: decoded.lbl || 'AdminKey' };
+  } catch {
+    return null;
+  }
+}
+
+function signGuestJwtToken(guestId) {
+  return jwt.sign(
+    {
+      sub: String(guestId),
+      role: 'guest',
+      typ: 'guest',
+    },
+    JWT_ACCESS_SECRET,
+    { algorithm: 'HS256', expiresIn: '24h' }
+  );
+}
+
+function verifyGuestJwtToken(token) {
+  if (typeof token !== 'string' || !token.trim()) return null;
+  try {
+    const decoded = jwt.verify(token, JWT_ACCESS_SECRET, { algorithms: ['HS256'] });
+    if (!decoded || typeof decoded !== 'object' || decoded.typ !== 'guest' || typeof decoded.sub !== 'string') {
+      return null;
+    }
+    return { guestId: decoded.sub, role: 'guest' };
   } catch {
     return null;
   }
@@ -104,4 +212,10 @@ module.exports = {
   verifyRoomAccessTicket,
   signUserAuthToken,
   verifyUserAuthToken,
+  signUserRefreshToken,
+  verifyUserRefreshToken,
+  signGuestJwtToken,
+  verifyGuestJwtToken,
+  signAdminPanelToken,
+  verifyAdminPanelToken,
 };

@@ -55,11 +55,29 @@ const userSchema = new mongoose.Schema({
     default: 0,
     select: false,
   },
+  role: {
+    type: String,
+    enum: ['user', 'admin'],
+    default: 'user',
+  },
+  isBanned: {
+    type: Boolean,
+    default: false,
+  },
+  lastLoginAt: {
+    type: Date,
+    default: null,
+  },
+  lastActiveAt: {
+    type: Date,
+    default: null,
+  },
   stats: {
     roomsCreated: { type: Number, default: 0 },
     messagesSent: { type: Number, default: 0 },
     gamesPlayed: { type: Number, default: 0 },
     gamesWon: { type: Number, default: 0 },
+    gamesLost: { type: Number, default: 0 },
     gamesDrawn: { type: Number, default: 0 },
   },
   recentRooms: {

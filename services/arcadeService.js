@@ -215,6 +215,7 @@ function createArcadeManager() {
       state: createInitialGameState(gameType, 0),
       createdAt: now,
       updatedAt: now,
+      roundStartedAt: null,
     };
     tables.set(code, table);
     return { ok: true, table };
@@ -249,6 +250,7 @@ function createArcadeManager() {
     table.players.push({ socketId, playerId, userId, name: playerName });
     table.status = 'playing';
     table.updatedAt = Date.now();
+    table.roundStartedAt = Date.now();
     return { ok: true, table };
   }
 
@@ -480,6 +482,7 @@ function createArcadeManager() {
       table.starterIndex = table.starterIndex === 0 ? 1 : 0;
       table.state = createInitialGameState(table.gameType, table.starterIndex);
       table.status = 'playing';
+      table.roundStartedAt = Date.now();
     }
 
     return { ok: true, table };
@@ -578,8 +581,40 @@ function createArcadeManager() {
     };
   }
 
+  function listAllTables() {
+    purgeExpiredTables();
+    const out = [];
+    for (const table of tables.values()) {
+      out.push({
+        code: table.code,
+        gameType: table.gameType,
+        status: table.status,
+        isPrivate: table.isPrivate,
+        players: table.players.map((p, idx) => ({
+          index: idx,
+          name: p.name,
+          userId: p.userId || null,
+          isGuest: !p.userId,
+        })),
+        scores: [...table.scores],
+        createdAt: table.createdAt,
+        updatedAt: table.updatedAt,
+      });
+    }
+    return out.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  function forceCloseTable(code) {
+    const table = tables.get(code);
+    if (!table) return null;
+    tables.delete(code);
+    return table;
+  }
+
   return {
     listPublicTables,
+    listAllTables,
+    forceCloseTable,
     getTable,
     getTableSummary,
     createTable,

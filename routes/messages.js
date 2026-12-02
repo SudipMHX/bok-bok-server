@@ -3,7 +3,10 @@ const mongoose = require('mongoose');
 const Message = require('../models/Message');
 const Room = require('../models/Room');
 const { createRoomMessage, serializeMessage } = require('../services/messageService');
+const { optionalAuth } = require('../middleware/auth');
 const { verifyRoomAccessTicket } = require('../utils/cryptoTokens');
+const { checkUsernameOwnership, touchUserActive } = require('../utils/userOwnership');
+const { recordDailyMetric, recordSystemEvent } = require('../services/analyticsService');
 const {
   validateRoomId,
   validateMessagePayload,
@@ -111,7 +114,7 @@ function createMessagesRouter(limiters) {
   });
 
   // POST /api/messages/:roomId - Post a new message to an active room
-  router.post('/:roomId', limiters.messagePostLimiter, async (req, res) => {
+  router.post('/:roomId', limiters.messagePostLimiter, optionalAuth, async (req, res) => {
     try {
       const roomCheck = validateRoomId(req.params.roomId);
       if (!roomCheck.valid) {
@@ -133,6 +136,27 @@ function createMessagesRouter(limiters) {
 
       const roomId = roomCheck.value;
       const { senderName, text } = bodyCheck.value;
+
+      const ownership = await checkUsernameOwnership(senderName, req.authUser?.userId || null);
+      if (!ownership.allowed) {
+        recordDailyMetric({ securityBlocks: 1 }).catch(() => {});
+        recordSystemEvent({
+          level: 'warn',
+          category: 'security',
+          event: 'REGISTERED_USERNAME_BLOCKED',
+          actorUserId: req.authUser?.userId || null,
+          actorName: senderName,
+          roomId,
+          ip: req.ip,
+          detail: 'REST POST /api/messages blocked unauthenticated registered username',
+        }).catch(() => {});
+        return res.status(403).json({
+          success: false,
+          code: ownership.code,
+          message: ownership.message,
+          data: null,
+        });
+      }
 
       const room = await Room.findOne({
         roomId,
@@ -158,13 +182,22 @@ function createMessagesRouter(limiters) {
         });
       }
 
-      const result = await createRoomMessage({ roomId, senderName, text });
+      const result = await createRoomMessage({
+        roomId,
+        senderName: ownership.canonicalName,
+        text,
+      });
       if (!result.ok) {
         return res.status(result.status).json({
           success: false,
           message: result.message,
           data: null,
         });
+      }
+
+      recordDailyMetric({ messagesSent: 1 }).catch(() => {});
+      if (req.authUser?.userId) {
+        touchUserActive(req.authUser.userId);
       }
 
       const io = req.app.get('io');

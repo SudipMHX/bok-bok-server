@@ -480,4 +480,140 @@ describe('BokBok Optional Auth, Unique Usernames, Dashboard & /arcade/:id Table 
     });
     assert.equal(replayReset.status, 400);
   });
+
+  it('4. Realtime username checker enforces validation, NoSQL-safe allowlist, and rate limiting', async () => {
+    await fetch(`${srv.baseUrl}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'CheckerHero',
+        email: 'checker@example.com',
+        password: 'StrongPassword123',
+      }),
+    });
+
+    // Available username
+    const availRes = await fetch(`${srv.baseUrl}/api/auth/check-username?username=FreshNick_99`);
+    assert.equal(availRes.status, 200);
+    assert.equal(availRes.headers.get('cache-control'), 'no-store');
+    const availJson = await availRes.json();
+    assert.equal(availJson.data.available, true);
+
+    // Taken username (case-insensitive)
+    const takenRes = await fetch(`${srv.baseUrl}/api/auth/check-username?username=checkerhero`);
+    assert.equal(takenRes.status, 200);
+    const takenJson = await takenRes.json();
+    assert.equal(takenJson.data.available, false);
+
+    // Invalid username format
+    const shortRes = await fetch(`${srv.baseUrl}/api/auth/check-username?username=ab`);
+    assert.equal(shortRes.status, 400);
+    const badCharsRes = await fetch(`${srv.baseUrl}/api/auth/check-username?username=bad!name`);
+    assert.equal(badCharsRes.status, 400);
+
+    // NoSQL injection attempt & extra query parameter blocked
+    const nosqlRes = await fetch(`${srv.baseUrl}/api/auth/check-username?username[$ne]=a`);
+    assert.equal(nosqlRes.status, 400);
+    const extraParamRes = await fetch(`${srv.baseUrl}/api/auth/check-username?username=FreshNick_99&admin=1`);
+    assert.equal(extraParamRes.status, 400);
+
+    // Isolated server to verify strict 30-req/5-min anti-enumeration limiter
+    const { server: rlServer, io: rlIo } = createServerApp({
+      allowedOrigins: [ALLOWED_ORIGIN],
+      trustProxy: false,
+      nodeEnv: 'production',
+    });
+    await new Promise((resolve) => rlServer.listen(0, '127.0.0.1', resolve));
+    const { port: rlPort } = rlServer.address();
+    try {
+      for (let i = 0; i < 30; i += 1) {
+        const res = await fetch(`http://127.0.0.1:${rlPort}/api/auth/check-username?username=probe_${i}`);
+        assert.equal(res.status, 200);
+      }
+      const blocked = await fetch(`http://127.0.0.1:${rlPort}/api/auth/check-username?username=probe_31`);
+      assert.equal(blocked.status, 429);
+    } finally {
+      rlIo.close();
+      await new Promise((resolve) => rlServer.close(resolve));
+    }
+  });
+
+  it('5. Records solo vs-Bot game wins for signed-in users, deduplicates nonces, and shows in /dashboard', async () => {
+    const signupRes = await fetch(`${srv.baseUrl}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'BotSlayer',
+        email: 'botslayer@example.com',
+        password: 'StrongPassword123',
+      }),
+    });
+    const token = (await signupRes.json()).data.token;
+
+    // Unauthenticated call rejected
+    const unauth = await fetch(`${srv.baseUrl}/api/auth/arcade-bot-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gameType: 'wordduel', result: 'win', scoreLine: '1-0' }),
+    });
+    assert.equal(unauth.status, 401);
+
+    // Invalid payload rejected
+    const badGame = await fetch(`${srv.baseUrl}/api/auth/arcade-bot-result`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ gameType: 'chess', result: 'win' }),
+    });
+    assert.equal(badGame.status, 400);
+
+    // Valid win recorded
+    const winRes = await fetch(`${srv.baseUrl}/api/auth/arcade-bot-result`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        gameType: 'wordduel',
+        result: 'win',
+        scoreLine: '1-0',
+        matchNonce: 'bot_round_123456',
+      }),
+    });
+    assert.equal(winRes.status, 200);
+    const winJson = await winRes.json();
+    assert.equal(winJson.data.user.stats.gamesPlayed, 1);
+    assert.equal(winJson.data.user.stats.gamesWon, 1);
+
+    // Duplicate nonce does not double-count
+    const dupRes = await fetch(`${srv.baseUrl}/api/auth/arcade-bot-result`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        gameType: 'wordduel',
+        result: 'win',
+        scoreLine: '1-0',
+        matchNonce: 'bot_round_123456',
+      }),
+    });
+    assert.equal(dupRes.status, 200);
+    assert.equal((await dupRes.json()).data.deduped, true);
+
+    // Dashboard reflects the recorded bot win
+    const dashRes = await fetch(`${srv.baseUrl}/api/auth/dashboard`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const dash = (await dashRes.json()).data;
+    assert.equal(dash.user.stats.gamesPlayed, 1);
+    assert.equal(dash.user.stats.gamesWon, 1);
+    assert.equal(dash.recentMatches[0].opponentName, 'BokBot');
+    assert.equal(dash.recentMatches[0].result, 'win');
+    assert.equal(dash.gameBreakdown.wordduel.wins, 1);
+  });
 });

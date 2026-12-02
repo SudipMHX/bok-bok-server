@@ -4,6 +4,7 @@ const { validateEnv } = require('./utils/env');
 const { createServerApp } = require('./app');
 const { startCleanupJob } = require('./utils/cleanup');
 const { logSecurityEvent } = require('./utils/securityLogger');
+const { ensureSeedAdmin } = require('./utils/seedAdmin');
 
 let config;
 try {
@@ -80,6 +81,14 @@ mongoose
       level: 'info',
       category: 'database',
       event: 'MONGODB_CONNECTED',
+    });
+    await ensureSeedAdmin({ seedAnalytics: false }).catch((err) => {
+      logSecurityEvent({
+        level: 'warn',
+        category: 'startup',
+        event: 'ADMIN_SEED_WARNING',
+        detail: err?.message || 'Unable to verify seed admin',
+      });
     });
     cleanupHandle = await startCleanupJob(60_000, io);
     server.listen(config.port, '0.0.0.0', () => {

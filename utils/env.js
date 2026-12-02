@@ -65,12 +65,23 @@ function validateEnv(env = process.env) {
 
   const trustProxy = parseTrustProxy(env.TRUST_PROXY, nodeEnv);
 
+  const adminEmails = typeof env.ADMIN_EMAILS === 'string'
+    ? env.ADMIN_EMAILS.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+    : [];
+  const adminUsernames = typeof env.ADMIN_USERNAMES === 'string'
+    ? env.ADMIN_USERNAMES.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+    : [];
+  const adminSecret = typeof env.ADMIN_SECRET === 'string' ? env.ADMIN_SECRET.trim() : '';
+
   return {
     nodeEnv,
     port,
     mongoUri: mongoUri.trim(),
     allowedOrigins,
     trustProxy,
+    adminEmails,
+    adminUsernames,
+    adminSecret,
   };
 }
 

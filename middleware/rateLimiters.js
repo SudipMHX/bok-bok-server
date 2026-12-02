@@ -75,6 +75,13 @@ function createRateLimiters() {
       max: 25,
       message: 'Too many authentication attempts. Please wait a few minutes.',
     }),
+    // Realtime username availability checks (tightly bounded to deter enumeration/scraping)
+    usernameCheckLimiter: createLimiter({
+      name: 'username_check',
+      windowMs: 5 * 60 * 1000,
+      max: 30,
+      message: 'Too many username checks. Please wait a few minutes.',
+    }),
   };
 }
 

@@ -11,6 +11,7 @@ const User = require('./models/User');
 const createAuthRouter = require('./routes/auth');
 const createRoomsRouter = require('./routes/rooms');
 const createMessagesRouter = require('./routes/messages');
+const createAdminRouter = require('./routes/admin');
 const { createRateLimiters } = require('./middleware/rateLimiters');
 const {
   createRoomMessage,
@@ -20,7 +21,13 @@ const {
   toggleQuestionUpvote,
   reportRoomMessage,
 } = require('./services/messageService');
-const { createArcadeManager } = require('./services/arcadeService');
+const { ARCADE_GAMES, createArcadeManager } = require('./services/arcadeService');
+const {
+  recordArcadeMatch,
+  recordDailyMetric,
+  recordSystemEvent,
+} = require('./services/analyticsService');
+const { checkUsernameOwnership, touchUserActive } = require('./utils/userOwnership');
 const {
   hashSha256,
   verifyPasscode,
@@ -92,6 +99,9 @@ function createServerApp(config) {
     trustProxy = false,
     nodeEnv = 'development',
     mailer = null,
+    adminEmails = [],
+    adminUsernames = [],
+    adminSecret = '',
   } = config;
   const allowSet = new Set(allowedOrigins);
 
@@ -117,8 +127,15 @@ function createServerApp(config) {
         err.statusCode = 403;
         return callback(err);
       },
-      methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'x-admin-token', 'x-room-ticket'],
+      methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        'x-admin-token',
+        'x-admin-panel-token',
+        'x-refresh-token',
+        'x-room-ticket',
+      ],
       maxAge: 600,
     })
   );
@@ -131,10 +148,19 @@ function createServerApp(config) {
 
   const limiters = createRateLimiters();
   const arcade = createArcadeManager();
+  const seenGuestBotNonces = new Set();
   app.use('/api', limiters.globalApiLimiter);
-  app.use('/api/auth', createAuthRouter(limiters, { nodeEnv, mailer }));
+  app.use('/api/auth', createAuthRouter(limiters, { nodeEnv, mailer, adminEmails, adminUsernames }));
   app.use('/api/rooms', createRoomsRouter(limiters));
   app.use('/api/messages', createMessagesRouter(limiters));
+  app.use(
+    '/api/admin',
+    createAdminRouter(limiters, {
+      arcade,
+      adminSecret,
+      broadcastArcadeLobby: () => io.to('arcade:lobby').emit('arcade_tables', { tables: arcade.listPublicTables() }),
+    })
+  );
   app.get('/api/arcade/tables', limiters.publicRoomsLimiter, (_req, res) => {
     res.status(200).json({
       success: true,
@@ -159,7 +185,7 @@ function createServerApp(config) {
     return res.status(200).json({ success: true, message: 'Table found.', data: summary });
   });
 
-  app.post('/api/arcade/tables', limiters.publicRoomsLimiter, (req, res) => {
+  app.post('/api/arcade/tables', limiters.publicRoomsLimiter, async (req, res) => {
     const authHeader = req.headers?.authorization;
     const authUser =
       typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
@@ -169,23 +195,96 @@ function createServerApp(config) {
     if (!check.valid) {
       return res.status(400).json({ success: false, message: check.error, data: null });
     }
+    const ownership = await checkUsernameOwnership(check.value.playerName, authUser?.userId || null);
+    if (!ownership.allowed) {
+      recordDailyMetric({ securityBlocks: 1 }).catch(() => {});
+      recordSystemEvent({
+        level: 'warn',
+        category: 'security',
+        event: 'REGISTERED_USERNAME_BLOCKED',
+        actorUserId: authUser?.userId || null,
+        actorName: check.value.playerName,
+        ip: req.ip,
+        detail: 'Blocked unauthenticated arcade table creation with registered username',
+      }).catch(() => {});
+      return res.status(403).json({
+        success: false,
+        code: ownership.code,
+        message: ownership.message,
+        data: null,
+      });
+    }
     const fn = req.body?.quickMatch ? arcade.quickMatch : arcade.createTable;
     const result = fn({
       gameType: check.value.gameType,
       playerId: check.value.playerId,
       userId: authUser?.userId || null,
-      playerName: check.value.playerName,
+      playerName: ownership.canonicalName,
       isPrivate: check.value.isPrivate,
     });
     if (!result.ok) {
       return res.status(400).json({ success: false, message: result.message, data: null });
     }
+    if (authUser?.userId) touchUserActive(authUser.userId);
     broadcastArcadeLobby();
     return res.status(201).json({
       success: true,
       message: 'Arcade table ready.',
       data: arcade.getTableSummary(result.table.code),
     });
+  });
+
+  // POST /api/arcade/bot-match - Persist solo vs-Bot matches (including guest sessions)
+  app.post('/api/arcade/bot-match', limiters.messagePostLimiter, async (req, res) => {
+    if (!isPlainObject(req.body)) {
+      return res.status(400).json({ success: false, message: 'Invalid match payload.', data: null });
+    }
+    const { gameType, result, scoreLine, playerName, playerId, matchNonce } = req.body;
+    if (typeof gameType !== 'string' || !ARCADE_GAMES.includes(gameType)) {
+      return res.status(400).json({ success: false, message: 'Unsupported game type.', data: null });
+    }
+    if (typeof result !== 'string' || !['win', 'loss', 'draw'].includes(result)) {
+      return res.status(400).json({ success: false, message: 'Invalid match result.', data: null });
+    }
+    const cleanScoreLine =
+      typeof scoreLine === 'string' && /^\d{1,3}-\d{1,3}$/.test(scoreLine.trim())
+        ? scoreLine.trim()
+        : '1-0';
+    const cleanName = typeof playerName === 'string' && playerName.trim()
+      ? playerName.trim().slice(0, 30)
+      : 'Guest';
+    if (matchNonce !== undefined) {
+      if (typeof matchNonce !== 'string' || !/^[a-zA-Z0-9_-]{8,64}$/.test(matchNonce)) {
+        return res.status(400).json({ success: false, message: 'Invalid match nonce.', data: null });
+      }
+      const nonceKey = `guest:${matchNonce}`;
+      if (seenGuestBotNonces.has(nonceKey)) {
+        return res.status(200).json({ success: true, message: 'Match already recorded.', data: { deduped: true } });
+      }
+      seenGuestBotNonces.add(nonceKey);
+      if (seenGuestBotNonces.size > 2000) {
+        const oldest = seenGuestBotNonces.values().next().value;
+        if (oldest) seenGuestBotNonces.delete(oldest);
+      }
+    }
+
+    const isDraw = result === 'draw';
+    const isWin = result === 'win';
+    await recordArcadeMatch({
+      code: `BOT-${gameType.slice(0, 3).toUpperCase()}`,
+      gameType,
+      mode: 'bot',
+      isPrivate: true,
+      players: [
+        { name: cleanName, playerId: typeof playerId === 'string' ? playerId.slice(0, 64) : null, isBot: false, seatIndex: 0 },
+        { name: 'BokBot', isBot: true, seatIndex: 1 },
+      ],
+      winnerIndex: isDraw ? null : isWin ? 0 : 1,
+      winnerName: isDraw ? null : isWin ? cleanName : 'BokBot',
+      isDraw,
+      scoreLine: cleanScoreLine,
+    });
+    return res.status(201).json({ success: true, message: 'Bot match stored.', data: null });
   });
 
   // Catch-all 404
@@ -532,10 +631,28 @@ function createServerApp(config) {
           currentParticipantId ||
           crypto.randomBytes(12).toString('base64url');
         const roomTemplate = room.template || 'standard';
-        const effectiveName =
-          roomTemplate === 'confession'
-            ? getConfessionAlias(roomId, resolvedPid)
-            : senderName;
+        let effectiveName = senderName;
+        if (roomTemplate === 'confession') {
+          effectiveName = getConfessionAlias(roomId, resolvedPid);
+        } else {
+          const ownership = await checkUsernameOwnership(senderName, socket.data.userId);
+          if (!ownership.allowed) {
+            recordDailyMetric({ securityBlocks: 1 }).catch(() => {});
+            recordSystemEvent({
+              level: 'warn',
+              category: 'security',
+              event: 'REGISTERED_USERNAME_BLOCKED',
+              actorUserId: socket.data.userId || null,
+              actorName: senderName,
+              roomId,
+              ip: clientIp,
+              detail: 'WS join_room blocked unauthenticated registered username',
+            }).catch(() => {});
+            socket.emit('error', { code: ownership.code, message: ownership.message });
+            return;
+          }
+          effectiveName = ownership.canonicalName;
+        }
 
         if (currentRoomId !== roomId) {
           await socket.join(roomId);
@@ -582,6 +699,7 @@ function createServerApp(config) {
         });
 
         if (socket.data.userId) {
+          touchUserActive(socket.data.userId);
           User.updateOne(
             { _id: socket.data.userId },
             {
@@ -758,7 +876,9 @@ function createServerApp(config) {
         }
 
         io.to(roomId).emit('receive_message', result.data);
+        recordDailyMetric({ messagesSent: 1 }).catch(() => {});
         if (socket.data.userId) {
+          touchUserActive(socket.data.userId);
           User.updateOne(
             { _id: socket.data.userId },
             { $inc: { 'stats.messagesSent': 1 } }
@@ -878,6 +998,7 @@ function createServerApp(config) {
       if (!targetSockets.some((ts) => ts.id === socket.id)) {
         socket.emit('receive_whisper', whisperMsg);
       }
+      recordDailyMetric({ whispersSent: 1 }).catch(() => {});
       return ack({ success: true, data: whisperMsg });
     });
 
@@ -959,6 +1080,7 @@ function createServerApp(config) {
           return ack({ success: false, message: result.message });
         }
         io.to(roomId).emit('receive_message', result.data);
+        recordDailyMetric({ icebreakersDrawn: 1 }).catch(() => {});
         return ack({ success: true, data: result.data });
       } catch (err) {
         logSecurityEvent({
@@ -1013,6 +1135,7 @@ function createServerApp(config) {
         });
         if (!result.ok) return ack({ success: false, message: result.message });
         io.to(roomId).emit('receive_message', result.data);
+        recordDailyMetric({ battlesCreated: 1 }).catch(() => {});
         return ack({ success: true, data: result.data });
       } catch (err) {
         logSecurityEvent({
@@ -1100,6 +1223,7 @@ function createServerApp(config) {
         });
         if (!result.ok) return ack({ success: false, message: result.message });
         io.to(roomId).emit('receive_message', result.data);
+        recordDailyMetric({ challengesDrawn: 1 }).catch(() => {});
         return ack({ success: true, data: result.data });
       } catch (err) {
         logSecurityEvent({
@@ -1177,8 +1301,17 @@ function createServerApp(config) {
           activeRoomCount: activeCount,
         });
         if (!result.ok) return ack({ success: false, message: result.message });
+        recordDailyMetric({ reportsSubmitted: 1 }).catch(() => {});
         if (result.data.hidden) {
           io.to(roomId).emit('message_hidden', { messageId: result.data.messageId });
+          recordSystemEvent({
+            level: 'warn',
+            category: 'moderation',
+            event: 'MESSAGE_AUTO_HIDDEN',
+            roomId,
+            ip: clientIp,
+            detail: `Message ${result.data.messageId} auto-hidden after ${result.data.reportCount} reports`,
+          }).catch(() => {});
         }
         return ack({ success: true, data: result.data });
       } catch (err) {
@@ -1201,7 +1334,7 @@ function createServerApp(config) {
       return ack({ success: true, tables: arcade.listPublicTables() });
     });
 
-    socket.on('arcade_create', (payload, callback) => {
+    socket.on('arcade_create', async (payload, callback) => {
       const ack = typeof callback === 'function' ? callback : () => {};
       if (arcadeActionPer10s.hit(socket.id)) {
         return ack({ success: false, message: 'Too many arcade actions. Slow down.' });
@@ -1211,21 +1344,36 @@ function createServerApp(config) {
         recordInvalidEvent('arcade_create', check.error);
         return ack({ success: false, message: check.error });
       }
+      const ownership = await checkUsernameOwnership(check.value.playerName, socket.data.userId);
+      if (!ownership.allowed) {
+        recordDailyMetric({ securityBlocks: 1 }).catch(() => {});
+        recordSystemEvent({
+          level: 'warn',
+          category: 'security',
+          event: 'REGISTERED_USERNAME_BLOCKED',
+          actorUserId: socket.data.userId || null,
+          actorName: check.value.playerName,
+          ip: clientIp,
+          detail: 'WS arcade_create blocked unauthenticated registered username',
+        }).catch(() => {});
+        return ack({ success: false, code: ownership.code, message: ownership.message });
+      }
       const res = arcade.createTable({
         gameType: check.value.gameType,
         socketId: socket.id,
         playerId: check.value.playerId,
         userId: socket.data.userId,
-        playerName: check.value.playerName,
+        playerName: ownership.canonicalName,
         isPrivate: check.value.isPrivate,
       });
       if (!res.ok) return ack({ success: false, message: res.message });
+      if (socket.data.userId) touchUserActive(socket.data.userId);
       emitArcadeTable(res.table);
       broadcastArcadeLobby();
       return ack({ success: true, data: arcade.getClientView(res.table, socket.id) });
     });
 
-    socket.on('arcade_join', (payload, callback) => {
+    socket.on('arcade_join', async (payload, callback) => {
       const ack = typeof callback === 'function' ? callback : () => {};
       if (arcadeActionPer10s.hit(socket.id)) {
         return ack({ success: false, message: 'Too many arcade actions. Slow down.' });
@@ -1235,20 +1383,35 @@ function createServerApp(config) {
         recordInvalidEvent('arcade_join', check.error);
         return ack({ success: false, message: check.error });
       }
+      const ownership = await checkUsernameOwnership(check.value.playerName, socket.data.userId);
+      if (!ownership.allowed) {
+        recordDailyMetric({ securityBlocks: 1 }).catch(() => {});
+        recordSystemEvent({
+          level: 'warn',
+          category: 'security',
+          event: 'REGISTERED_USERNAME_BLOCKED',
+          actorUserId: socket.data.userId || null,
+          actorName: check.value.playerName,
+          ip: clientIp,
+          detail: `WS arcade_join (${check.value.code}) blocked unauthenticated registered username`,
+        }).catch(() => {});
+        return ack({ success: false, code: ownership.code, message: ownership.message });
+      }
       const res = arcade.joinTable({
         code: check.value.code,
         socketId: socket.id,
         playerId: check.value.playerId,
         userId: socket.data.userId,
-        playerName: check.value.playerName,
+        playerName: ownership.canonicalName,
       });
       if (!res.ok) return ack({ success: false, message: res.message });
+      if (socket.data.userId) touchUserActive(socket.data.userId);
       emitArcadeTable(res.table);
       broadcastArcadeLobby();
       return ack({ success: true, data: arcade.getClientView(res.table, socket.id) });
     });
 
-    socket.on('arcade_quick_match', (payload, callback) => {
+    socket.on('arcade_quick_match', async (payload, callback) => {
       const ack = typeof callback === 'function' ? callback : () => {};
       if (arcadeActionPer10s.hit(socket.id)) {
         return ack({ success: false, message: 'Too many arcade actions. Slow down.' });
@@ -1258,20 +1421,35 @@ function createServerApp(config) {
         recordInvalidEvent('arcade_quick_match', check.error);
         return ack({ success: false, message: check.error });
       }
+      const ownership = await checkUsernameOwnership(check.value.playerName, socket.data.userId);
+      if (!ownership.allowed) {
+        recordDailyMetric({ securityBlocks: 1 }).catch(() => {});
+        recordSystemEvent({
+          level: 'warn',
+          category: 'security',
+          event: 'REGISTERED_USERNAME_BLOCKED',
+          actorUserId: socket.data.userId || null,
+          actorName: check.value.playerName,
+          ip: clientIp,
+          detail: 'WS arcade_quick_match blocked unauthenticated registered username',
+        }).catch(() => {});
+        return ack({ success: false, code: ownership.code, message: ownership.message });
+      }
       const res = arcade.quickMatch({
         gameType: check.value.gameType,
         socketId: socket.id,
         playerId: check.value.playerId,
         userId: socket.data.userId,
-        playerName: check.value.playerName,
+        playerName: ownership.canonicalName,
       });
       if (!res.ok) return ack({ success: false, message: res.message });
+      if (socket.data.userId) touchUserActive(socket.data.userId);
       emitArcadeTable(res.table);
       broadcastArcadeLobby();
       return ack({ success: true, data: arcade.getClientView(res.table, socket.id) });
     });
 
-    socket.on('arcade_move', (payload, callback) => {
+    socket.on('arcade_move', async (payload, callback) => {
       const ack = typeof callback === 'function' ? callback : () => {};
       if (arcadeActionPer10s.hit(socket.id)) {
         return ack({ success: false, message: 'Slow down!' });
@@ -1290,43 +1468,86 @@ function createServerApp(config) {
       if (!res.ok) return ack({ success: false, message: res.message });
       emitArcadeTable(res.table);
 
-      // Persist match stats for signed-in players when a round finishes
+      // Persist match stats for all matches (ArcadeMatch) + signed-in User stats when a round finishes
       if (prevStatus === 'playing' && res.table.status === 'finished') {
-        const { state, players, scores, code: tableCode, gameType } = res.table;
+        const { state, players, scores, code: tableCode, gameType, isPrivate, roundStartedAt } = res.table;
+        const isDrawMatch = Boolean(state.isDraw);
+        const winnerIdx = isDrawMatch ? null : state.winner;
+        const winnerName =
+          winnerIdx === 0 || winnerIdx === 1 ? players[winnerIdx]?.name || null : null;
+        const durationMs = roundStartedAt ? Math.max(0, Date.now() - roundStartedAt) : null;
+
+        const persistOps = [
+          recordArcadeMatch({
+            code: tableCode,
+            gameType,
+            mode: 'multiplayer',
+            isPrivate: Boolean(isPrivate),
+            players: players.map((p, idx) => ({
+              name: p.name,
+              playerId: p.playerId,
+              userId: p.userId,
+              isBot: false,
+              seatIndex: idx,
+            })),
+            winnerIndex: winnerIdx,
+            winnerName,
+            isDraw: isDrawMatch,
+            scoreLine: `${scores[0]}-${scores[1]}`,
+            durationMs,
+          }),
+        ];
+
         for (let i = 0; i < players.length; i += 1) {
           const p = players[i];
           if (!p?.userId) continue;
           const opp = players[i === 0 ? 1 : 0];
           const isDraw = Boolean(state.isDraw);
           const isWin = !isDraw && state.winner === i;
+          const isLoss = !isDraw && !isWin;
           const resultLabel = isDraw ? 'draw' : isWin ? 'win' : 'loss';
-          User.updateOne(
-            { _id: p.userId },
-            {
-              $inc: {
-                'stats.gamesPlayed': 1,
-                ...(isWin ? { 'stats.gamesWon': 1 } : {}),
-                ...(isDraw ? { 'stats.gamesDrawn': 1 } : {}),
-              },
-              $push: {
-                recentMatches: {
-                  $each: [
-                    {
-                      code: tableCode,
-                      gameType,
-                      opponentName: opp?.name || 'Opponent',
-                      result: resultLabel,
-                      scoreLine: `${scores[0]}-${scores[1]}`,
-                      playedAt: new Date(),
+          persistOps.push(
+            Promise.resolve(
+              User.updateOne(
+                { _id: p.userId },
+                {
+                  $inc: {
+                    'stats.gamesPlayed': 1,
+                    ...(isWin ? { 'stats.gamesWon': 1 } : {}),
+                    ...(isLoss ? { 'stats.gamesLost': 1 } : {}),
+                    ...(isDraw ? { 'stats.gamesDrawn': 1 } : {}),
+                  },
+                  $set: { lastActiveAt: new Date() },
+                  $push: {
+                    recentMatches: {
+                      $each: [
+                        {
+                          code: tableCode,
+                          gameType,
+                          opponentName: String(opp?.name || 'Opponent').slice(0, 30),
+                          result: resultLabel,
+                          scoreLine: `${scores[0]}-${scores[1]}`,
+                          playedAt: new Date(),
+                        },
+                      ],
+                      $position: 0,
+                      $slice: 20,
                     },
-                  ],
-                  $position: 0,
-                  $slice: 20,
-                },
-              },
-            }
-          ).then(null, () => {});
+                  },
+                }
+              )
+            ).catch((err) => {
+              logSecurityEvent({
+                level: 'error',
+                category: 'database',
+                event: 'ARCADE_STAT_UPDATE_ERROR',
+                ip: clientIp,
+                detail: err?.message || 'Failed to update user match stats',
+              });
+            })
+          );
         }
+        await Promise.all(persistOps);
       }
 
       return ack({ success: true });
